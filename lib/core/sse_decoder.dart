@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 
 class SseEvent {
@@ -15,26 +14,28 @@ class SseEvent {
 
 class SseDecoder {
   String _buffer = '';
-
   String _data = '';
   String? _event;
   String? _id;
+  bool _closed = false;
 
   List<SseEvent> add(List<int> bytes) {
-    _buffer += utf8.decode(
-      bytes,
-      allowMalformed: true,
-    );
+    if (_closed || bytes.isEmpty) {
+      return const [];
+    }
+
+    _buffer += utf8.decode(bytes, allowMalformed: true);
 
     final output = <SseEvent>[];
 
     while (true) {
       final newline = _buffer.indexOf('\n');
 
-      if (newline < 0) break;
+      if (newline < 0) {
+        break;
+      }
 
       var line = _buffer.substring(0, newline);
-
       _buffer = _buffer.substring(newline + 1);
 
       if (line.endsWith('\r')) {
@@ -51,7 +52,9 @@ class SseDecoder {
         continue;
       }
 
-      if (line.startsWith(':')) continue;
+      if (line.startsWith(':')) {
+        continue;
+      }
 
       final separator = line.indexOf(':');
 
@@ -70,14 +73,25 @@ class SseDecoder {
       switch (field) {
         case 'data':
           _data += '$value\n';
+          break;
 
         case 'event':
           _event = value;
+          break;
 
         case 'id':
           if (!value.contains('\u0000')) {
             _id = value;
           }
+          break;
+
+        case 'retry':
+          // Retry timing is intentionally not managed here.
+          break;
+
+        default:
+          // Ignore unknown SSE fields.
+          break;
       }
     }
 
@@ -104,6 +118,12 @@ class SseDecoder {
   }
 
   List<SseEvent> close() {
+    if (_closed) {
+      return const [];
+    }
+
+    _closed = true;
+
     final output = <SseEvent>[];
 
     if (_buffer.isNotEmpty) {
@@ -113,14 +133,41 @@ class SseDecoder {
         line = line.substring(0, line.length - 1);
       }
 
-      if (line.startsWith('data:')) {
-        var value = line.substring(5);
+      if (line.startsWith(':')) {
+        // Comment line; ignore it.
+      } else {
+        final separator = line.indexOf(':');
+
+        final field = separator < 0
+            ? line
+            : line.substring(0, separator);
+
+        var value = separator < 0
+            ? ''
+            : line.substring(separator + 1);
 
         if (value.startsWith(' ')) {
           value = value.substring(1);
         }
 
-        _data += '$value\n';
+        switch (field) {
+          case 'data':
+            _data += '$value\n';
+            break;
+
+          case 'event':
+            _event = value;
+            break;
+
+          case 'id':
+            if (!value.contains('\u0000')) {
+              _id = value;
+            }
+            break;
+
+          default:
+            break;
+        }
       }
     }
 
