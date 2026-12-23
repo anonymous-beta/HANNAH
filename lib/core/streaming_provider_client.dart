@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -65,7 +64,7 @@ class StreamingProviderClient {
     if (_closed) {
       throw const ProviderError(
         type: ProviderErrorType.cancelled,
-        message: 'The streaming client has been closed.',
+        message: 'Streaming client is closed.',
       );
     }
 
@@ -73,7 +72,7 @@ class StreamingProviderClient {
         request.model.trim().isEmpty) {
       throw const ProviderError(
         type: ProviderErrorType.invalidConfiguration,
-        message: 'An API key and model ID are required.',
+        message: 'API key and model ID are required.',
       );
     }
 
@@ -86,7 +85,8 @@ class StreamingProviderClient {
 
     switch (request.provider) {
       case StreamingProvider.openaiCompatible:
-        headers['Authorization'] = 'Bearer ${request.apiKey}';
+        headers['Authorization'] =
+            'Bearer ${request.apiKey}';
 
         body = {
           'model': request.model,
@@ -96,9 +96,14 @@ class StreamingProviderClient {
               'role': 'system',
               'content': request.systemPrompt,
             },
-            ...request.messages.map((item) => item.toJson()),
+            ...request.messages.map(
+              (item) => item.toJson(),
+            ),
           ],
           'max_tokens': request.maxTokens,
+          'stream_options': {
+            'include_usage': true,
+          },
           if (request.temperature != null)
             'temperature': request.temperature,
         };
@@ -114,18 +119,15 @@ class StreamingProviderClient {
           'stream': true,
           'max_tokens': request.maxTokens,
           'system': request.systemPrompt,
-          'messages': request.messages
-              .map((item) => {
-                    'role': item.role,
-                    'content': item.content,
-                  })
-              .toList(),
+          'messages': request.messages.map(
+            (item) => item.toJson(),
+          ).toList(),
           if (request.temperature != null)
             'temperature': request.temperature,
         };
     }
 
-    final http.Request outgoing = http.Request(
+    final outgoing = http.Request(
       'POST',
       request.endpoint,
     );
@@ -136,11 +138,13 @@ class StreamingProviderClient {
     http.StreamedResponse response;
 
     try {
-      response = await _client.send(outgoing).timeout(timeout);
+      response = await _client.send(outgoing).timeout(
+        const Duration(seconds: 45),
+      );
     } on TimeoutException {
       throw const ProviderError(
         type: ProviderErrorType.timeout,
-        message: 'The provider connection timed out.',
+        message: 'Connection timed out.',
         retryable: true,
       );
     } on ProviderError {
@@ -167,15 +171,39 @@ class StreamingProviderClient {
 
     final decoder = SseDecoder();
 
-    await for (final chunk in response.stream) {
-      if (_closed) {
-        throw const ProviderError(
-          type: ProviderErrorType.cancelled,
-          message: 'Generation cancelled.',
-        );
+    try {
+      await for (final chunk in response.stream.timeout(
+        timeout,
+        onTimeout: (sink) {
+          sink.addError(
+            const ProviderError(
+              type: ProviderErrorType.timeout,
+              message: 'The provider stopped sending data.',
+              retryable: true,
+            ),
+          );
+        },
+      )) {
+        if (_closed) {
+          throw const ProviderError(
+            type: ProviderErrorType.cancelled,
+            message: 'Generation cancelled.',
+          );
+        }
+
+        for (final event in decoder.add(chunk)) {
+          final delta = _extractDelta(
+            request.provider,
+            event,
+          );
+
+          if (delta != null && delta.isNotEmpty) {
+            yield delta;
+          }
+        }
       }
 
-      for (final event in decoder.add(chunk)) {
+      for (final event in decoder.close()) {
         final delta = _extractDelta(
           request.provider,
           event,
@@ -185,17 +213,14 @@ class StreamingProviderClient {
           yield delta;
         }
       }
-    }
-
-    for (final event in decoder.close()) {
-      final delta = _extractDelta(
-        request.provider,
-        event,
+    } on ProviderError {
+      rethrow;
+    } on TimeoutException {
+      throw const ProviderError(
+        type: ProviderErrorType.timeout,
+        message: 'The provider stopped responding.',
+        retryable: true,
       );
-
-      if (delta != null && delta.isNotEmpty) {
-        yield delta;
-      }
     }
   }
 
@@ -203,9 +228,10 @@ class StreamingProviderClient {
     StreamingProvider provider,
     SseEvent event,
   ) {
-    if (event.data.isEmpty) return null;
-
-    if (event.data == '[DONE]') return null;
+    if (event.data.isEmpty ||
+        event.data == '[DONE]') {
+      return null;
+    }
 
     Map<String, dynamic> data;
 
@@ -239,15 +265,6 @@ class StreamingProviderClient {
       return null;
     }
 
-    if (event.event == 'content_block_delta' ||
-        data['type'] == 'content_block_delta') {
-      final delta = data['delta'] as Map?;
-
-      if (delta?['type'] == 'text_delta') {
-        return delta?['text'] as String?;
-      }
-    }
-
     if (event.event == 'error' ||
         data['type'] == 'error') {
       final error = data['error'] as Map?;
@@ -255,8 +272,16 @@ class StreamingProviderClient {
       throw ProviderError(
         type: ProviderErrorType.invalidResponse,
         message: error?['message']?.toString() ??
-            'The Anthropic provider returned an error.',
+            'Anthropic returned an error.',
       );
+    }
+
+    if (data['type'] == 'content_block_delta') {
+      final delta = data['delta'] as Map?;
+
+      if (delta?['type'] == 'text_delta') {
+        return delta?['text'] as String?;
+      }
     }
 
     return null;
