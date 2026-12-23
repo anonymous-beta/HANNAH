@@ -1,4 +1,4 @@
-
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -11,6 +11,9 @@ import 'package:mime/mime.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
+import 'core/provider_error.dart';
+import 'core/streaming_provider_client.dart';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const HannahApp());
@@ -22,6 +25,8 @@ const panel2 = Color(0xFF1B1E23);
 const line = Color(0xFF292D33);
 const silver = Color(0xFFE7E9EC);
 const muted = Color(0xFF9299A3);
+const success = Color(0xFF91C5A8);
+const danger = Color(0xFFE58B8B);
 
 class HannahApp extends StatelessWidget {
   const HannahApp({super.key});
@@ -85,6 +90,11 @@ extension ApiKindLabel on ApiKind {
         ApiKind.gemini => 'Google Gemini',
         ApiKind.custom => 'Custom OpenAI-compatible',
       };
+
+  bool get supportsStreaming =>
+      this == ApiKind.openai ||
+      this == ApiKind.custom ||
+      this == ApiKind.anthropic;
 }
 
 class ProviderConfig {
@@ -98,7 +108,6 @@ class ProviderConfig {
   }) : id = id ?? const Uuid().v4();
 
   final String id;
-
   String name;
   String baseUrl;
   String apiKey;
@@ -114,7 +123,9 @@ class ProviderConfig {
         'kind': kind.name,
       };
 
-  factory ProviderConfig.fromJson(Map<String, dynamic> json) {
+  factory ProviderConfig.fromJson(
+    Map<String, dynamic> json,
+  ) {
     return ProviderConfig(
       id: json['id'] as String?,
       name: json['name'] as String? ?? '',
@@ -136,6 +147,8 @@ class ChatMessage {
     required this.text,
     DateTime? createdAt,
     this.attachmentName,
+    this.failed = false,
+    this.cancelled = false,
   })  : id = id ?? const Uuid().v4(),
         createdAt = createdAt ?? DateTime.now();
 
@@ -144,6 +157,8 @@ class ChatMessage {
   final String text;
   final DateTime createdAt;
   final String? attachmentName;
+  final bool failed;
+  final bool cancelled;
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -151,9 +166,13 @@ class ChatMessage {
         'text': text,
         'createdAt': createdAt.toIso8601String(),
         'attachmentName': attachmentName,
+        'failed': failed,
+        'cancelled': cancelled,
       };
 
-  factory ChatMessage.fromJson(Map<String, dynamic> json) {
+  factory ChatMessage.fromJson(
+    Map<String, dynamic> json,
+  ) {
     return ChatMessage(
       id: json['id'] as String?,
       role: json['role'] as String,
@@ -162,6 +181,8 @@ class ChatMessage {
         json['createdAt'] as String? ?? '',
       ),
       attachmentName: json['attachmentName'] as String?,
+      failed: json['failed'] == true,
+      cancelled: json['cancelled'] == true,
     );
   }
 }
@@ -194,8 +215,8 @@ class HannahStore {
 
   static Future<void> saveProviders(
     List<ProviderConfig> providers,
-  ) {
-    return secure.write(
+  ) async {
+    await secure.write(
       key: providersKey,
       value: jsonEncode(
         providers.map((item) => item.toJson()).toList(),
@@ -278,38 +299,29 @@ class ProviderClient {
 
     base = base.replaceFirst(RegExp(r'/+$'), '');
 
-    return switch (provider.kind) {
-      ApiKind.openai || ApiKind.custom => Uri.parse(
-          base.endsWith('/chat/completions')
-              ? base
-              : '$base/chat/completions',
-        ),
-      ApiKind.anthropic => Uri.parse(
-          base.endsWith('/messages')
-              ? base
-              : '$base/v1/messages',
-        ),
-      ApiKind.gemini => Uri.parse(
-          base.contains(':generateContent')
-              ? base
-              : '$base/v1beta/models/${provider.model}:generateContent',
-        ),
-    };
-  }
+    final uri = Uri.parse(base);
 
-  static Future<String> test(
-    ProviderConfig provider,
-  ) async {
-    return send(
-      provider,
-      [
-        ChatMessage(
-          role: 'user',
-          text: 'Reply with exactly: HANNAH connection test successful.',
-        ),
-      ],
-      'You are performing an API connectivity test. Reply briefly.',
-    );
+    if (!uri.hasAuthority ||
+        (uri.scheme != 'https' && uri.scheme != 'http')) {
+      throw Exception('The API endpoint is invalid.');
+    }
+
+    return switch (provider.kind) {
+      ApiKind.openai || ApiKind.custom =>
+        base.endsWith('/chat/completions')
+            ? uri
+            : Uri.parse('$base/chat/completions'),
+      ApiKind.anthropic =>
+        base.endsWith('/messages')
+            ? uri
+            : Uri.parse('$base/v1/messages'),
+      ApiKind.gemini =>
+        base.contains(':generateContent')
+            ? uri
+            : Uri.parse(
+                '$base/v1beta/models/${provider.model}:generateContent',
+              ),
+    };
   }
 
   static Future<String> send(
@@ -318,15 +330,10 @@ class ProviderClient {
     String systemPrompt, {
     PlatformFile? attachment,
   }) async {
-    if (provider.apiKey.trim().isEmpty) {
-      throw Exception('API key is missing.');
+    if (provider.apiKey.trim().isEmpty ||
+        provider.model.trim().isEmpty) {
+      throw Exception('API key and model ID are required.');
     }
-
-    if (provider.model.trim().isEmpty) {
-      throw Exception('Model ID is missing.');
-    }
-
-    final uri = endpoint(provider);
 
     final recent = history.length > 24
         ? history.sublist(history.length - 24)
@@ -336,6 +343,8 @@ class ProviderClient {
       'Content-Type': 'application/json',
     };
 
+    final uri = endpoint(provider);
+
     Map<String, dynamic> body;
 
     if (provider.kind == ApiKind.anthropic) {
@@ -344,21 +353,9 @@ class ProviderClient {
         'anthropic-version': '2023-06-01',
       });
 
-      final contents = recent
-          .where((item) => item.role != 'system')
-          .map(
-            (item) => {
-              'role': item.role == 'assistant'
-                  ? 'assistant'
-                  : 'user',
-              'content': item.text,
-            },
-          )
-          .toList();
-
       if (attachment != null) {
         throw Exception(
-          'Attachments are not yet implemented for this adapter.',
+          'Image attachments are not enabled for this Anthropic adapter yet.',
         );
       }
 
@@ -366,32 +363,35 @@ class ProviderClient {
         'model': provider.model,
         'max_tokens': 2048,
         'system': systemPrompt,
-        'messages': contents,
+        'messages': recent.map(
+          (item) => {
+            'role': item.role,
+            'content': item.text,
+          },
+        ).toList(),
       };
     } else if (provider.kind == ApiKind.gemini) {
       final geminiUri = uri.replace(
         queryParameters: {
+          ...uri.queryParameters,
           'key': provider.apiKey,
         },
       );
 
-      final contents = recent
-          .where((item) => item.role != 'system')
-          .map(
-            (item) => {
-              'role': item.role == 'assistant'
-                  ? 'model'
-                  : 'user',
-              'parts': [
-                {'text': item.text},
-              ],
-            },
-          )
-          .toList();
+      final contents = recent.map(
+        (item) => {
+          'role': item.role == 'assistant'
+              ? 'model'
+              : 'user',
+          'parts': [
+            {'text': item.text},
+          ],
+        },
+      ).toList();
 
       if (attachment != null) {
         throw Exception(
-          'Gemini attachments require a provider-specific media adapter.',
+          'Gemini media attachments require a dedicated media adapter.',
         );
       }
 
@@ -407,17 +407,16 @@ class ProviderClient {
         },
       };
 
-      final response = await http
-          .post(
-            geminiUri,
-            headers: headers,
-            body: jsonEncode(body),
-          )
-          .timeout(const Duration(seconds: 90));
+      final response = await http.post(
+        geminiUri,
+        headers: headers,
+        body: jsonEncode(body),
+      ).timeout(const Duration(seconds: 90));
 
       return _parseGemini(response);
     } else {
-      headers['Authorization'] = 'Bearer ${provider.apiKey}';
+      headers['Authorization'] =
+          'Bearer ${provider.apiKey}';
 
       final contents = <Map<String, dynamic>>[
         {
@@ -438,8 +437,7 @@ class ProviderClient {
 
         if (!mime.startsWith('image/')) {
           throw Exception(
-            'This adapter currently sends image attachments only. '
-            'Video, audio and documents need provider-specific support.',
+            'Only image attachments are supported by this adapter.',
           );
         }
 
@@ -478,18 +476,17 @@ class ProviderClient {
       };
     }
 
-    final response = await http
-        .post(
-          uri,
-          headers: headers,
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 90));
+    final response = await http.post(
+      uri,
+      headers: headers,
+      body: jsonEncode(body),
+    ).timeout(const Duration(seconds: 90));
 
     if (response.statusCode < 200 ||
         response.statusCode >= 300) {
-      throw Exception(
-        'HTTP ${response.statusCode}: ${_errorMessage(response.body)}',
+      throw ProviderError.fromHttp(
+        response.statusCode,
+        _errorMessage(response.body),
       );
     }
 
@@ -499,25 +496,23 @@ class ProviderClient {
     if (provider.kind == ApiKind.anthropic) {
       final blocks = data['content'] as List? ?? [];
 
-      final text = blocks
+      final result = blocks
           .whereType<Map>()
           .where((block) => block['type'] == 'text')
           .map((block) => block['text'] ?? '')
           .join('\n');
 
-      if (text.isEmpty) {
-        throw Exception('The provider returned no text content.');
+      if (result.isEmpty) {
+        throw Exception('The provider returned no text.');
       }
 
-      return text;
+      return result;
     }
 
     final choices = data['choices'] as List? ?? [];
 
     if (choices.isEmpty) {
-      throw Exception(
-        'The API responded but returned no choices.',
-      );
+      throw Exception('The provider returned no choices.');
     }
 
     final message =
@@ -525,26 +520,24 @@ class ProviderClient {
 
     final content = message?['content'];
 
-    if (content is String && content.isNotEmpty) {
-      return content;
-    }
+    if (content is String) return content;
 
     if (content is List) {
       return content
-          .map(
-            (part) => part is Map ? part['text'] ?? '' : '',
-          )
+          .whereType<Map>()
+          .map((part) => part['text'] ?? '')
           .join('\n');
     }
 
-    throw Exception('Unrecognized or empty response format.');
+    throw Exception('Unrecognized response format.');
   }
 
   static String _parseGemini(http.Response response) {
     if (response.statusCode < 200 ||
         response.statusCode >= 300) {
-      throw Exception(
-        'HTTP ${response.statusCode}: ${_errorMessage(response.body)}',
+      throw ProviderError.fromHttp(
+        response.statusCode,
+        _errorMessage(response.body),
       );
     }
 
@@ -562,17 +555,16 @@ class ProviderClient {
             as List? ??
         [];
 
-    final text = parts
-        .map(
-          (part) => part is Map ? part['text'] ?? '' : '',
-        )
+    final result = parts
+        .whereType<Map>()
+        .map((part) => part['text'] ?? '')
         .join('\n');
 
-    if (text.isEmpty) {
-      throw Exception('Gemini returned an empty response.');
+    if (result.isEmpty) {
+      throw Exception('Gemini returned no text.');
     }
 
-    return text;
+    return result;
   }
 
   static String _errorMessage(String raw) {
@@ -582,16 +574,17 @@ class ProviderClient {
       if (decoded is Map) {
         final error = decoded['error'];
 
-        if (error is Map && error['message'] != null) {
-          return error['message'].toString();
+        if (error is Map) {
+          return error['message']?.toString() ??
+              'Provider request failed.';
         }
 
-        return (decoded['message'] ?? error ?? raw).toString();
+        return decoded['message']?.toString() ?? raw;
       }
     } catch (_) {}
 
-    return raw.length > 450
-        ? raw.substring(0, 450)
+    return raw.length > 400
+        ? raw.substring(0, 400)
         : raw;
   }
 }
@@ -613,10 +606,16 @@ class _AppShellState extends State<AppShell> {
   List<ChatMessage> messages = [];
 
   bool busy = false;
+  bool loaded = false;
+  bool stopped = false;
 
   PlatformFile? attachment;
 
+  StreamSubscription<String>? streamSubscription;
+  StreamingProviderClient? streamingClient;
+
   final input = TextEditingController();
+  final scrollController = ScrollController();
 
   ProviderConfig? get active {
     for (final item in providers) {
@@ -635,11 +634,14 @@ class _AppShellState extends State<AppShell> {
   @override
   void dispose() {
     input.dispose();
+    scrollController.dispose();
+    streamSubscription?.cancel();
+    streamingClient?.close();
     super.dispose();
   }
 
   Future<void> _load() async {
-    final loaded = await Future.wait([
+    final loadedData = await Future.wait([
       HannahStore.loadProviders(),
       HannahStore.loadHistory(),
       HannahStore.loadPrompt(),
@@ -649,16 +651,29 @@ class _AppShellState extends State<AppShell> {
     if (!mounted) return;
 
     setState(() {
-      providers = loaded[0] as List<ProviderConfig>;
-      messages = loaded[1] as List<ChatMessage>;
-      prompt = loaded[2] as String;
-      activeId = loaded[3] as String?;
+      providers = loadedData[0] as List<ProviderConfig>;
+      messages = loadedData[1] as List<ChatMessage>;
+      prompt = loadedData[2] as String;
+      activeId = loadedData[3] as String?;
+      loaded = true;
     });
   }
 
   Future<void> _save() async {
     await HannahStore.saveProviders(providers);
     await HannahStore.saveHistory(messages);
+  }
+
+  void _scrollToBottom() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !scrollController.hasClients) return;
+
+      scrollController.animateTo(
+        scrollController.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 180),
+        curve: Curves.easeOut,
+      );
+    });
   }
 
   Future<void> _send() async {
@@ -672,7 +687,7 @@ class _AppShellState extends State<AppShell> {
 
     if (provider == null) {
       setState(() => tab = 1);
-      _snack('Add an AI connection before starting a chat.');
+      _snack('Add an AI connection first.');
       return;
     }
 
@@ -686,54 +701,285 @@ class _AppShellState extends State<AppShell> {
       attachmentName: picked?.name,
     );
 
+    final assistant = ChatMessage(
+      role: 'assistant',
+      text: '',
+    );
+
     setState(() {
       messages.add(userMessage);
+      messages.add(assistant);
       input.clear();
       attachment = null;
       busy = true;
+      stopped = false;
     });
 
     await HannahStore.saveHistory(messages);
+    _scrollToBottom();
+
+    if (provider.kind.supportsStreaming &&
+        picked == null) {
+      await _stream(provider, assistant);
+    } else {
+      await _ordinaryRequest(
+        provider,
+        assistant,
+        picked,
+      );
+    }
+  }
+
+  Future<void> _stream(
+    ProviderConfig provider,
+    ChatMessage assistant,
+  ) async {
+    final client = StreamingProviderClient();
+
+    streamingClient = client;
+
+    final history = messages
+        .where((item) => item.id != assistant.id)
+        .map(
+          (item) => StreamingTurn(
+            role: item.role,
+            content: item.text,
+          ),
+        )
+        .toList();
+
+    final request = StreamingRequest(
+      provider: provider.kind == ApiKind.anthropic
+          ? StreamingProvider.anthropic
+          : StreamingProvider.openaiCompatible,
+      endpoint: ProviderClient.endpoint(provider),
+      apiKey: provider.apiKey,
+      model: provider.model,
+      systemPrompt: prompt,
+      messages: history,
+    );
+
+    final index = messages.indexWhere(
+      (item) => item.id == assistant.id,
+    );
+
+    if (index < 0) {
+      _finish();
+      return;
+    }
 
     try {
+      streamSubscription = client.generate(request).listen(
+        (chunk) {
+          if (!mounted || stopped) return;
+
+          setState(() {
+            final current = messages[index];
+
+            messages[index] = ChatMessage(
+              id: current.id,
+              role: current.role,
+              text: current.text + chunk,
+              createdAt: current.createdAt,
+            );
+          });
+
+          _scrollToBottom();
+        },
+        onError: (Object error) async {
+          if (!mounted) return;
+
+          setState(() {
+            final current = messages[index];
+
+            messages[index] = ChatMessage(
+              id: current.id,
+              role: current.role,
+              text: current.text.isEmpty
+                  ? 'Request failed\n\n${error.toString().replaceFirst('Exception: ', '')}'
+                  : current.text,
+              createdAt: current.createdAt,
+              failed: true,
+            );
+          });
+
+          await _finish();
+        },
+        onDone: () async {
+          if (!mounted) return;
+
+          if (messages[index].text.isEmpty &&
+              !stopped) {
+            setState(() {
+              final current = messages[index];
+
+              messages[index] = ChatMessage(
+                id: current.id,
+                role: current.role,
+                text: 'The provider finished without returning text.',
+                failed: true,
+                createdAt: current.createdAt,
+              );
+            });
+          }
+
+          await _finish();
+        },
+        cancelOnError: true,
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          messages[index] = ChatMessage(
+            id: assistant.id,
+            role: 'assistant',
+            text: 'Request failed\n\n$error',
+            failed: true,
+          );
+        });
+      }
+
+      await _finish();
+    }
+  }
+
+  Future<void> _ordinaryRequest(
+    ProviderConfig provider,
+    ChatMessage assistant,
+    PlatformFile? picked,
+  ) async {
+    final index = messages.indexWhere(
+      (item) => item.id == assistant.id,
+    );
+
+    if (index < 0) {
+      await _finish();
+      return;
+    }
+
+    try {
+      final history = messages
+          .where((item) => item.id != assistant.id)
+          .toList();
+
       final answer = await ProviderClient.send(
         provider,
-        messages,
+        history,
         prompt,
         attachment: picked,
       );
 
-      if (mounted) {
-        setState(() {
-          messages.add(
-            ChatMessage(
-              role: 'assistant',
-              text: answer,
-            ),
-          );
-        });
-      }
+      if (!mounted || stopped) return;
+
+      setState(() {
+        messages[index] = ChatMessage(
+          id: assistant.id,
+          role: 'assistant',
+          text: answer,
+          createdAt: assistant.createdAt,
+        );
+      });
     } catch (error) {
       if (mounted) {
         setState(() {
-          messages.add(
-            ChatMessage(
-              role: 'assistant',
-              text: 'Request failed\n\n'
-                  '${error.toString().replaceFirst('Exception: ', '')}',
-            ),
+          messages[index] = ChatMessage(
+            id: assistant.id,
+            role: 'assistant',
+            text: 'Request failed\n\n$error',
+            failed: true,
+            createdAt: assistant.createdAt,
           );
         });
       }
     } finally {
-      if (mounted) {
-        setState(() => busy = false);
-        await HannahStore.saveHistory(messages);
+      await _finish();
+    }
+  }
+
+  Future<void> _stop() async {
+    if (!busy) return;
+
+    stopped = true;
+
+    final subscription = streamSubscription;
+    streamSubscription = null;
+
+    await subscription?.cancel();
+
+    if (!mounted) return;
+
+    setState(() {
+      final index = messages.lastIndexWhere(
+        (item) => item.role == 'assistant',
+      );
+
+      if (index >= 0) {
+        final current = messages[index];
+
+        messages[index] = ChatMessage(
+          id: current.id,
+          role: current.role,
+          text: current.text.isEmpty
+              ? 'Generation stopped.'
+              : current.text,
+          createdAt: current.createdAt,
+          cancelled: true,
+        );
+      }
+
+      busy = false;
+    });
+
+    await HannahStore.saveHistory(messages);
+  }
+
+  Future<void> _finish() async {
+    streamSubscription = null;
+
+    streamingClient?.close();
+    streamingClient = null;
+
+    if (mounted) {
+      setState(() => busy = false);
+    }
+
+    await HannahStore.saveHistory(messages);
+  }
+
+  Future<void> _retry() async {
+    if (busy || messages.isEmpty) return;
+
+    final lastAssistant = messages.lastIndexWhere(
+      (item) => item.role == 'assistant',
+    );
+
+    if (lastAssistant < 0) return;
+
+    if (messages[lastAssistant].failed) {
+      setState(() {
+        messages.removeAt(lastAssistant);
+      });
+
+      final lastUser = messages.lastIndexWhere(
+        (item) => item.role == 'user',
+      );
+
+      if (lastUser >= 0) {
+        final user = messages[lastUser];
+
+        input.text = user.text;
+        setState(() {
+          messages.removeAt(lastUser);
+        });
+
+        await _send();
       }
     }
   }
 
   Future<void> _pick() async {
+    if (busy) return;
+
     final result = await FilePicker.platform.pickFiles(
       withData: true,
       type: FileType.any,
@@ -806,9 +1052,9 @@ class _AppShellState extends State<AppShell> {
     await _save();
   }
 
-  void _snack(String text) {
+  void _snack(String message) {
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text(text)),
+      SnackBar(content: Text(message)),
     );
   }
 
@@ -828,7 +1074,9 @@ class _AppShellState extends State<AppShell> {
               child: const Center(
                 child: Text(
                   'H',
-                  style: TextStyle(fontWeight: FontWeight.w700),
+                  style: TextStyle(
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ),
             ),
@@ -847,10 +1095,12 @@ class _AppShellState extends State<AppShell> {
           if (tab == 0)
             IconButton(
               tooltip: 'New chat',
-              onPressed: () async {
-                setState(() => messages = []);
-                await HannahStore.saveHistory(messages);
-              },
+              onPressed: busy
+                  ? null
+                  : () async {
+                      setState(() => messages = []);
+                      await HannahStore.saveHistory(messages);
+                    },
               icon: const Icon(Icons.add_comment_outlined),
             ),
           IconButton(
@@ -861,28 +1111,32 @@ class _AppShellState extends State<AppShell> {
         ],
       ),
       body: SafeArea(
-        child: IndexedStack(
-          index: tab,
-          children: [
-            _chat(),
-            SettingsView(
-              providers: providers,
-              activeId: activeId,
-              prompt: prompt,
-              onAdd: _addProvider,
-              onEdit: _editProvider,
-              onDelete: _deleteProvider,
-              onSelect: (id) async {
-                setState(() => activeId = id);
-                await HannahStore.saveActive(id);
-              },
-              onPromptSave: (value) async {
-                setState(() => prompt = value);
-                await HannahStore.savePrompt(value);
-              },
-            ),
-          ],
-        ),
+        child: !loaded
+            ? const Center(
+                child: CircularProgressIndicator(),
+              )
+            : IndexedStack(
+                index: tab,
+                children: [
+                  _chat(),
+                  SettingsView(
+                    providers: providers,
+                    activeId: activeId,
+                    prompt: prompt,
+                    onAdd: _addProvider,
+                    onEdit: _editProvider,
+                    onDelete: _deleteProvider,
+                    onSelect: (id) async {
+                      setState(() => activeId = id);
+                      await HannahStore.saveActive(id);
+                    },
+                    onPromptSave: (value) async {
+                      setState(() => prompt = value);
+                      await HannahStore.savePrompt(value);
+                    },
+                  ),
+                ],
+              ),
       ),
       bottomNavigationBar: NavigationBar(
         backgroundColor: panel,
@@ -926,12 +1180,12 @@ class _AppShellState extends State<AppShell> {
                 const Icon(
                   Icons.circle,
                   size: 8,
-                  color: Color(0xFF86B89A),
+                  color: success,
                 ),
                 const SizedBox(width: 9),
                 Expanded(
                   child: Text(
-                    '${active!.name.isEmpty ? active!.kind.label : active!.name}  ·  ${active!.model}',
+                    '${active!.name.isEmpty ? active!.kind.label : active!.name} · ${active!.model}',
                     style: const TextStyle(
                       color: muted,
                       fontSize: 12,
@@ -940,7 +1194,9 @@ class _AppShellState extends State<AppShell> {
                   ),
                 ),
                 TextButton(
-                  onPressed: () => setState(() => tab = 1),
+                  onPressed: busy
+                      ? null
+                      : () => setState(() => tab = 1),
                   child: const Text('Change'),
                 ),
               ],
@@ -950,39 +1206,15 @@ class _AppShellState extends State<AppShell> {
           child: messages.isEmpty
               ? _empty()
               : ListView.builder(
+                  controller: scrollController,
                   padding: const EdgeInsets.fromLTRB(
                     15,
                     18,
                     15,
                     12,
                   ),
-                  itemCount: messages.length + (busy ? 1 : 0),
+                  itemCount: messages.length,
                   itemBuilder: (context, index) {
-                    if (index == messages.length) {
-                      return const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: 15,
-                              height: 15,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                              ),
-                            ),
-                            SizedBox(width: 10),
-                            Text(
-                              'HANNAH is thinking…',
-                              style: TextStyle(
-                                color: muted,
-                                fontSize: 13,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    }
-
                     final message = messages[index];
                     final isUser = message.role == 'user';
 
@@ -999,23 +1231,51 @@ class _AppShellState extends State<AppShell> {
                         decoration: BoxDecoration(
                           color: isUser ? panel2 : panel,
                           borderRadius: BorderRadius.circular(15),
-                          border: Border.all(color: line),
+                          border: Border.all(
+                            color: message.failed
+                                ? danger.withValues(alpha: 0.5)
+                                : line,
+                          ),
                         ),
                         child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                          crossAxisAlignment:
+                              CrossAxisAlignment.start,
                           children: [
-                            Text(
-                              isUser ? 'YOU' : 'HANNAH',
-                              style: const TextStyle(
-                                color: muted,
-                                fontSize: 10,
-                                letterSpacing: 1.2,
-                                fontWeight: FontWeight.w700,
-                              ),
+                            Row(
+                              children: [
+                                Text(
+                                  isUser ? 'YOU' : 'HANNAH',
+                                  style: const TextStyle(
+                                    color: muted,
+                                    fontSize: 10,
+                                    letterSpacing: 1.2,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const Spacer(),
+                                if (message.cancelled)
+                                  const Text(
+                                    'STOPPED',
+                                    style: TextStyle(
+                                      color: muted,
+                                      fontSize: 9,
+                                    ),
+                                  ),
+                                if (message.failed)
+                                  const Text(
+                                    'FAILED',
+                                    style: TextStyle(
+                                      color: danger,
+                                      fontSize: 9,
+                                    ),
+                                  ),
+                              ],
                             ),
                             if (message.attachmentName != null)
                               Padding(
-                                padding: const EdgeInsets.only(top: 7),
+                                padding: const EdgeInsets.only(
+                                  top: 7,
+                                ),
                                 child: Text(
                                   'Attachment: ${message.attachmentName}',
                                   style: const TextStyle(
@@ -1027,6 +1287,28 @@ class _AppShellState extends State<AppShell> {
                             const SizedBox(height: 6),
                             if (isUser)
                               SelectableText(message.text)
+                            else if (message.text.isEmpty &&
+                                busy &&
+                                index == messages.length - 1)
+                              const Row(
+                                children: [
+                                  SizedBox(
+                                    width: 14,
+                                    height: 14,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  ),
+                                  SizedBox(width: 10),
+                                  Text(
+                                    'Thinking…',
+                                    style: TextStyle(
+                                      color: muted,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              )
                             else
                               MarkdownBody(
                                 data: message.text,
@@ -1039,6 +1321,18 @@ class _AppShellState extends State<AppShell> {
                                     height: 1.5,
                                     color: silver,
                                   ),
+                                ),
+                              ),
+                            if (message.failed)
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: TextButton.icon(
+                                  onPressed: busy ? null : _retry,
+                                  icon: const Icon(
+                                    Icons.refresh,
+                                    size: 16,
+                                  ),
+                                  label: const Text('Retry'),
                                 ),
                               ),
                           ],
@@ -1092,27 +1386,23 @@ class _AppShellState extends State<AppShell> {
                   controller: input,
                   minLines: 1,
                   maxLines: 5,
+                  enabled: !busy,
                   decoration: const InputDecoration(
                     hintText: 'Message HANNAH…',
                   ),
+                  onSubmitted: (_) => _send(),
                 ),
               ),
               const SizedBox(width: 8),
               IconButton.filled(
-                onPressed: busy ? null : _send,
+                onPressed: busy ? _stop : _send,
                 style: IconButton.styleFrom(
-                  backgroundColor: silver,
-                  foregroundColor: ink,
+                  backgroundColor: busy ? panel2 : silver,
+                  foregroundColor: busy ? silver : ink,
                 ),
-                icon: busy
-                    ? const SizedBox(
-                        width: 17,
-                        height: 17,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                        ),
-                      )
-                    : const Icon(Icons.arrow_upward),
+                icon: Icon(
+                  busy ? Icons.stop : Icons.arrow_upward,
+                ),
               ),
             ],
           ),
@@ -1221,13 +1511,12 @@ class SettingsView extends StatelessWidget {
           style: TextStyle(
             fontSize: 25,
             fontWeight: FontWeight.w600,
-            letterSpacing: -0.7,
           ),
         ),
         const SizedBox(height: 5),
         const Text(
-          'Bring your own API credentials. '
-          'Keys are stored securely on this device.',
+          'Bring your own API credentials. Keys are stored '
+          'securely on this device.',
           style: TextStyle(
             color: muted,
             height: 1.45,
@@ -1328,8 +1617,7 @@ class SettingsView extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         const Text(
-          'Sent with requests to providers that support '
-          'system instructions.',
+          'These instructions are sent with supported requests.',
           style: TextStyle(
             color: muted,
             height: 1.4,
@@ -1354,10 +1642,9 @@ class SettingsView extends StatelessWidget {
         ),
         const SizedBox(height: 8),
         const Text(
-          'API keys are held in platform secure storage. '
+          'API keys are stored in platform secure storage. '
           'Chat history stays on this device. Messages and '
-          'attachments are sent to the selected AI provider '
-          'when you submit them.',
+          'attachments are transmitted to the selected provider.',
           style: TextStyle(
             color: muted,
             height: 1.5,
@@ -1366,7 +1653,7 @@ class SettingsView extends StatelessWidget {
         const SizedBox(height: 20),
         const Center(
           child: Text(
-            'HANNAH  ·  0.1.0  ·  Anonymous-beta',
+            'HANNAH · 0.1.0 · Anonymous-beta',
             style: TextStyle(
               color: muted,
               fontSize: 11,
@@ -1453,9 +1740,7 @@ class _PromptEditorState extends State<PromptEditor> {
 
               ScaffoldMessenger.of(context).showSnackBar(
                 const SnackBar(
-                  content: Text(
-                    'System prompt saved on this device.',
-                  ),
+                  content: Text('System prompt saved.'),
                 ),
               );
             },
@@ -1531,32 +1816,37 @@ class _ProviderDialogState extends State<ProviderDialog> {
         current.apiKey.isEmpty ||
         current.model.isEmpty) {
       setState(() {
-        status =
-            'Endpoint, API key and model ID are required.';
+        status = 'Endpoint, API key and model ID are required.';
       });
       return;
     }
 
     setState(() {
       testing = true;
-      status =
-          'Checking endpoint, authentication and model response…';
+      status = 'Testing connection…';
     });
 
     try {
-      await ProviderClient.test(current);
+      await ProviderClient.send(
+        current,
+        [
+          ChatMessage(
+            role: 'user',
+            text: 'Reply with exactly: HANNAH connection test successful.',
+          ),
+        ],
+        'You are performing a connection test. Reply briefly.',
+      );
 
       if (mounted) {
         setState(() {
-          status =
-              'Connection successful. The model returned a response.';
+          status = 'Connection successful.';
         });
       }
     } catch (error) {
       if (mounted) {
         setState(() {
-          status =
-              'Connection failed: ${error.toString().replaceFirst('Exception: ', '')}';
+          status = 'Connection failed: $error';
         });
       }
     } finally {
@@ -1595,12 +1885,10 @@ class _ProviderDialogState extends State<ProviderDialog> {
                   labelText: 'API format',
                 ),
                 items: ApiKind.values.map(
-                  (value) {
-                    return DropdownMenuItem(
-                      value: value,
-                      child: Text(value.label),
-                    );
-                  },
+                  (value) => DropdownMenuItem(
+                    value: value,
+                    child: Text(value.label),
+                  ),
                 ).toList(),
                 onChanged: (value) {
                   if (value != null) {
@@ -1668,10 +1956,8 @@ class _ProviderDialogState extends State<ProviderDialog> {
                   child: Text(
                     status!,
                     style: TextStyle(
-                      color: status!.startsWith(
-                        'Connection successful',
-                      )
-                          ? const Color(0xFF91C5A8)
+                      color: status!.startsWith('Connection successful')
+                          ? success
                           : muted,
                       fontSize: 12,
                     ),
@@ -1679,12 +1965,10 @@ class _ProviderDialogState extends State<ProviderDialog> {
                 ),
               const SizedBox(height: 8),
               const Text(
-                'Keys are stored in secure device storage. '
                 'Never commit API keys to GitHub.',
                 style: TextStyle(
                   color: muted,
                   fontSize: 11,
-                  height: 1.4,
                 ),
               ),
             ],
@@ -1704,8 +1988,7 @@ class _ProviderDialogState extends State<ProviderDialog> {
                 value.apiKey.isEmpty ||
                 value.model.isEmpty) {
               setState(() {
-                status =
-                    'Endpoint, API key and model ID are required.';
+                status = 'Complete all required fields.';
               });
               return;
             }
