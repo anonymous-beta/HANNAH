@@ -1,8 +1,10 @@
+
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -748,27 +750,27 @@ class _AppShellState extends State<AppShell> {
         )
         .toList();
 
-    final request = StreamingRequest(
-      provider: provider.kind == ApiKind.anthropic
-          ? StreamingProvider.anthropic
-          : StreamingProvider.openaiCompatible,
-      endpoint: ProviderClient.endpoint(provider),
-      apiKey: provider.apiKey,
-      model: provider.model,
-      systemPrompt: prompt,
-      messages: history,
-    );
-
     final index = messages.indexWhere(
       (item) => item.id == assistant.id,
     );
 
     if (index < 0) {
-      _finish();
+      await _finish();
       return;
     }
 
     try {
+      final request = StreamingRequest(
+        provider: provider.kind == ApiKind.anthropic
+            ? StreamingProvider.anthropic
+            : StreamingProvider.openaiCompatible,
+        endpoint: ProviderClient.endpoint(provider),
+        apiKey: provider.apiKey,
+        model: provider.model,
+        systemPrompt: prompt,
+        messages: history,
+      );
+
       streamSubscription = client.generate(request).listen(
         (chunk) {
           if (!mounted || stopped) return;
@@ -815,7 +817,7 @@ class _AppShellState extends State<AppShell> {
 
               messages[index] = ChatMessage(
                 id: current.id,
-                role: current.role,
+                role: 'assistant',
                 text: 'The provider finished without returning text.',
                 failed: true,
                 createdAt: current.createdAt,
@@ -906,6 +908,9 @@ class _AppShellState extends State<AppShell> {
 
     await subscription?.cancel();
 
+    streamingClient?.close();
+    streamingClient = null;
+
     if (!mounted) return;
 
     setState(() {
@@ -968,6 +973,7 @@ class _AppShellState extends State<AppShell> {
         final user = messages[lastUser];
 
         input.text = user.text;
+
         setState(() {
           messages.removeAt(lastUser);
         });
@@ -1536,13 +1542,17 @@ class SettingsView extends StatelessWidget {
             ),
             child: Row(
               children: [
-                Radio<String>(
-                  value: provider.id,
+                RadioGroup<String>(
                   groupValue: activeId,
                   onChanged: (value) {
-                    if (value != null) onSelect(value);
+                    if (value != null) {
+                      onSelect(value);
+                    }
                   },
-                  activeColor: silver,
+                  child: Radio<String>(
+                    value: provider.id,
+                    activeColor: silver,
+                  ),
                 ),
                 Expanded(
                   child: Column(
@@ -1880,7 +1890,7 @@ class _ProviderDialogState extends State<ProviderDialog> {
               ),
               const SizedBox(height: 10),
               DropdownButtonFormField<ApiKind>(
-                value: kind,
+                initialValue: kind,
                 decoration: const InputDecoration(
                   labelText: 'API format',
                 ),
