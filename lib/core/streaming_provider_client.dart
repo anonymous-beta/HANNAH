@@ -76,6 +76,22 @@ class StreamingProviderClient {
       );
     }
 
+    if (!request.endpoint.isAbsolute ||
+        (request.endpoint.scheme != 'https' &&
+            request.endpoint.scheme != 'http')) {
+      throw const ProviderError(
+        type: ProviderErrorType.invalidConfiguration,
+        message: 'The provider endpoint is not a valid HTTP URL.',
+      );
+    }
+
+    if (request.messages.isEmpty) {
+      throw const ProviderError(
+        type: ProviderErrorType.invalidConfiguration,
+        message: 'At least one conversation message is required.',
+      );
+    }
+
     final headers = <String, String>{
       'Content-Type': 'application/json',
       'Accept': 'text/event-stream',
@@ -85,20 +101,18 @@ class StreamingProviderClient {
 
     switch (request.provider) {
       case StreamingProvider.openaiCompatible:
-        headers['Authorization'] =
-            'Bearer ${request.apiKey}';
+        headers['Authorization'] = 'Bearer ${request.apiKey}';
 
         body = {
           'model': request.model,
           'stream': true,
           'messages': [
-            {
-              'role': 'system',
-              'content': request.systemPrompt,
-            },
-            ...request.messages.map(
-              (item) => item.toJson(),
-            ),
+            if (request.systemPrompt.trim().isNotEmpty)
+              {
+                'role': 'system',
+                'content': request.systemPrompt,
+              },
+            ...request.messages.map((item) => item.toJson()),
           ],
           'max_tokens': request.maxTokens,
           'stream_options': {
@@ -107,6 +121,7 @@ class StreamingProviderClient {
           if (request.temperature != null)
             'temperature': request.temperature,
         };
+        break;
 
       case StreamingProvider.anthropic:
         headers.addAll({
@@ -125,6 +140,7 @@ class StreamingProviderClient {
           if (request.temperature != null)
             'temperature': request.temperature,
         };
+        break;
     }
 
     final outgoing = http.Request(
@@ -150,6 +166,13 @@ class StreamingProviderClient {
     } on ProviderError {
       rethrow;
     } catch (error) {
+      if (_closed) {
+        throw const ProviderError(
+          type: ProviderErrorType.cancelled,
+          message: 'Generation cancelled.',
+        );
+      }
+
       throw ProviderError(
         type: ProviderErrorType.network,
         message: 'Network request failed: $error',
@@ -157,11 +180,24 @@ class StreamingProviderClient {
       );
     }
 
+    if (_closed) {
+      throw const ProviderError(
+        type: ProviderErrorType.cancelled,
+        message: 'Generation cancelled.',
+      );
+    }
+
     if (response.statusCode < 200 ||
         response.statusCode >= 300) {
-      final errorBody = await response.stream
-          .transform(utf8.decoder)
-          .join();
+      String errorBody;
+
+      try {
+        errorBody = await response.stream
+            .transform(utf8.decoder)
+            .join();
+      } catch (_) {
+        errorBody = 'Unable to read provider error response.';
+      }
 
       throw ProviderError.fromHttp(
         response.statusCode,
@@ -182,6 +218,7 @@ class StreamingProviderClient {
               retryable: true,
             ),
           );
+          sink.close();
         },
       )) {
         if (_closed) {
@@ -191,7 +228,16 @@ class StreamingProviderClient {
           );
         }
 
-        for (final event in decoder.add(chunk)) {
+        final events = decoder.add(chunk);
+
+        for (final event in events) {
+          if (_closed) {
+            throw const ProviderError(
+              type: ProviderErrorType.cancelled,
+              message: 'Generation cancelled.',
+            );
+          }
+
           final delta = _extractDelta(
             request.provider,
             event,
@@ -201,6 +247,13 @@ class StreamingProviderClient {
             yield delta;
           }
         }
+      }
+
+      if (_closed) {
+        throw const ProviderError(
+          type: ProviderErrorType.cancelled,
+          message: 'Generation cancelled.',
+        );
       }
 
       for (final event in decoder.close()) {
@@ -221,6 +274,19 @@ class StreamingProviderClient {
         message: 'The provider stopped responding.',
         retryable: true,
       );
+    } catch (error) {
+      if (_closed) {
+        throw const ProviderError(
+          type: ProviderErrorType.cancelled,
+          message: 'Generation cancelled.',
+        );
+      }
+
+      throw ProviderError(
+        type: ProviderErrorType.network,
+        message: 'Streaming response failed: $error',
+        retryable: true,
+      );
     }
   }
 
@@ -228,59 +294,103 @@ class StreamingProviderClient {
     StreamingProvider provider,
     SseEvent event,
   ) {
-    if (event.data.isEmpty ||
-        event.data == '[DONE]') {
+    if (event.data.isEmpty || event.data == '[DONE]') {
       return null;
     }
 
     Map<String, dynamic> data;
 
     try {
-      data = jsonDecode(event.data)
-          as Map<String, dynamic>;
+      final decoded = jsonDecode(event.data);
+
+      if (decoded is! Map<String, dynamic>) {
+        return null;
+      }
+
+      data = decoded;
     } catch (_) {
       return null;
     }
 
     if (provider == StreamingProvider.openaiCompatible) {
-      final choices = data['choices'] as List? ?? [];
+      if (data['error'] != null) {
+        final error = data['error'];
 
-      if (choices.isEmpty) return null;
+        final message = error is Map
+            ? error['message']?.toString()
+            : error.toString();
 
-      final delta =
-          (choices.first as Map)['delta'] as Map?;
+        throw ProviderError(
+          type: ProviderErrorType.invalidResponse,
+          message: message ?? 'The provider returned an error.',
+        );
+      }
 
-      final content = delta?['content'];
+      final choices = data['choices'];
 
-      if (content is String) return content;
+      if (choices is! List || choices.isEmpty) {
+        return null;
+      }
+
+      final firstChoice = choices.first;
+
+      if (firstChoice is! Map) {
+        return null;
+      }
+
+      final delta = firstChoice['delta'];
+
+      if (delta is! Map) {
+        return null;
+      }
+
+      final content = delta['content'];
+
+      if (content is String) {
+        return content;
+      }
 
       if (content is List) {
-        return content
-            .whereType<Map>()
-            .where((item) => item['type'] == 'text')
-            .map((item) => item['text'] ?? '')
-            .join();
+        final buffer = StringBuffer();
+
+        for (final item in content) {
+          if (item is Map && item['type'] == 'text') {
+            final text = item['text'];
+
+            if (text is String) {
+              buffer.write(text);
+            }
+          }
+        }
+
+        return buffer.toString();
       }
 
       return null;
     }
 
-    if (event.event == 'error' ||
-        data['type'] == 'error') {
-      final error = data['error'] as Map?;
+    if (event.event == 'error' || data['type'] == 'error') {
+      final error = data['error'];
+
+      final message = error is Map
+          ? error['message']?.toString()
+          : null;
 
       throw ProviderError(
         type: ProviderErrorType.invalidResponse,
-        message: error?['message']?.toString() ??
-            'Anthropic returned an error.',
+        message: message ?? 'Anthropic returned an error.',
       );
     }
 
     if (data['type'] == 'content_block_delta') {
-      final delta = data['delta'] as Map?;
+      final delta = data['delta'];
 
-      if (delta?['type'] == 'text_delta') {
-        return delta?['text'] as String?;
+      if (delta is Map && delta['type'] == 'text_delta') {
+        final text = delta['text'];
+
+        if (text is String) {
+          return text;
+        }
       }
     }
 
@@ -298,15 +408,37 @@ class StreamingProviderClient {
           return error['message']?.toString() ??
               'Provider request failed.';
         }
-      }
-    } catch (_) {}
 
-    return body.length > 400
-        ? body.substring(0, 400)
-        : body;
+        if (error is String) {
+          return error;
+        }
+
+        final message = decoded['message'];
+
+        if (message is String) {
+          return message;
+        }
+      }
+    } catch (_) {
+      // The provider may return a plain-text error.
+    }
+
+    final trimmed = body.trim();
+
+    if (trimmed.isEmpty) {
+      return 'The provider returned HTTP error status.';
+    }
+
+    return trimmed.length > 400
+        ? trimmed.substring(0, 400)
+        : trimmed;
   }
 
   void close() {
+    if (_closed) {
+      return;
+    }
+
     _closed = true;
     _client.close();
   }
